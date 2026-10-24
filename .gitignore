@@ -1,0 +1,4 @@
+# Created next to the script at runtime
+apps.txt
+state.json
+*.log

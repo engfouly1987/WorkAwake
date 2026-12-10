@@ -139,11 +139,22 @@ function Save-State {
 }
 
 # ---- Apps list -----------------------------------------------------------------
+# The parsed list is cached and the file is only re-read when its timestamp changes.
+$script:AppsCache = @()
+$script:AppsStamp = $null
 function Get-AppList {
-    if (-not (Test-Path $AppsFile)) { Set-Content -Path $AppsFile -Value $DefaultApps -Encoding UTF8 }
-    @(Get-Content $AppsFile -Encoding UTF8 |
-        ForEach-Object { ($_ -replace '#.*$', '').Trim() -replace '\.exe$', '' } |
-        Where-Object { $_ })
+    $item = Get-Item -LiteralPath $AppsFile -ErrorAction Ignore
+    if (-not $item) {
+        Set-Content -Path $AppsFile -Value $DefaultApps -Encoding UTF8
+        $item = Get-Item -LiteralPath $AppsFile
+    }
+    if ($item.LastWriteTimeUtc -ne $script:AppsStamp) {
+        $script:AppsCache = @(Get-Content -LiteralPath $AppsFile -Encoding UTF8 |
+            ForEach-Object { ($_ -replace '#.*$', '').Trim() -replace '\.exe$', '' } |
+            Where-Object { $_ })
+        $script:AppsStamp = $item.LastWriteTimeUtc
+    }
+    $script:AppsCache
 }
 
 # ---- Start with Windows ----------------------------------------------------------
@@ -225,6 +236,10 @@ $miStart  = New-MenuItem $T.Startup {
 Add-Separator
 $miExit   = New-MenuItem $T.Exit { $ctx.ExitThread() }
 
+# The Startup shortcut only matters when the menu is shown, so check it then
+# instead of on every timer tick.
+$menu.add_Opening({ $miStart.Checked = Test-Path $StartupLink })
+
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.ContextMenuStrip = $menu
 $tray.add_MouseDoubleClick({
@@ -236,16 +251,25 @@ function Set-Mode([string]$mode) {
     if ($mode -ne 'Off') { $State.LastOnMode = $mode }
     Save-State
     Update-Awake
+    Update-Timer
+}
+
+# Only Auto mode has to poll for apps. On and Off set a continuous execution state
+# once (in Update-Awake), which Windows keeps until it is changed, so the timer can stop.
+function Update-Timer {
+    $timer.Enabled = ($State.Mode -eq 'Auto')
 }
 
 # ---- The actual work: ask Windows to stay awake, or let it sleep ----------------------
+$script:LastApplied = $null
 function Update-Awake {
     try {
         $app = $null
         if ($State.Mode -eq 'Auto') {
-            $apps = Get-AppList
+            $apps = @(Get-AppList)
             if ($apps.Count -gt 0) {
-                $app = Get-Process -Name $apps -ErrorAction SilentlyContinue | Select-Object -First 1
+                # -ErrorAction Ignore: names that are not running produce no ErrorRecords
+                $app = Get-Process -Name $apps -ErrorAction Ignore | Select-Object -First 1
             }
         }
         $awake = ($State.Mode -eq 'On') -or ($null -ne $app)
@@ -256,6 +280,13 @@ function Update-Awake {
         } else {
             $flags = $ES_CONTINUOUS
         }
+
+        # Nothing changed since the last tick: the execution state (ES_CONTINUOUS)
+        # and the tray icon/menu are still correct, so skip the work.
+        $appName = if ($app) { $app.ProcessName } else { '' }
+        $key = "$($State.Mode)|$($State.ScreenOn)|$flags|$appName"
+        if ($key -eq $script:LastApplied) { return }
+
         [void][WorkAwakePower]::SetThreadExecutionState([uint32]$flags)
 
         switch ($State.Mode) {
@@ -277,7 +308,8 @@ function Update-Awake {
         $miOn.Checked     = ($State.Mode -eq 'On')
         $miOff.Checked    = ($State.Mode -eq 'Off')
         $miScreen.Checked = $State.ScreenOn
-        $miStart.Checked  = Test-Path $StartupLink
+
+        $script:LastApplied = $key
     } catch { Write-Log "Update-Awake error: $_" }
 }
 
@@ -289,8 +321,9 @@ $timer.add_Tick({ Update-Awake })
 $ctx = New-Object System.Windows.Forms.ApplicationContext
 try {
     Update-Awake
+    $miStart.Checked = Test-Path $StartupLink
     $tray.Visible = $true
-    $timer.Start()
+    Update-Timer
     Write-Log "tray icon shown, mode=$($State.Mode) screen=$($State.ScreenOn)"
     [System.Windows.Forms.Application]::Run($ctx)
 }

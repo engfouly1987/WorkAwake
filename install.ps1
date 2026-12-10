@@ -19,10 +19,14 @@ $args_ = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$s
 if (-not (Test-Path $src)) { throw "WorkAwake.ps1 was not found next to install.ps1 ($PSScriptRoot)." }
 
 # Stop a running copy (e.g. when updating)
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
+$pids = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
     Where-Object { $_.CommandLine -match 'WorkAwake\.ps1' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 800
+    ForEach-Object { $_.ProcessId })
+if ($pids.Count -gt 0) {
+    Stop-Process -Id $pids -Force -ErrorAction SilentlyContinue
+    # Wait only as long as needed (max 5 s) instead of a fixed pause
+    try { Wait-Process -Id $pids -Timeout 5 -ErrorAction Ignore } catch {}
+}
 
 # Copy (your apps.txt and settings are kept when updating)
 New-Item -ItemType Directory -Path $dest -Force | Out-Null

@@ -74,16 +74,34 @@ Write-Log "start pid=$PID ps=$($PSVersionTable.PSVersion)"
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WorkAwakePower {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint SetThreadExecutionState(uint esFlags);
-    [DllImport("user32.dll")]
-    public static extern bool DestroyIcon(IntPtr hIcon);
+# Win32 calls, declared with Reflection.Emit. Add-Type with C# source would start
+# csc.exe on every launch in Windows PowerShell 5.1; this builds the same
+# P/Invoke type in memory (no compiler, no files) with the same method names.
+if (-not ('WorkAwakePower' -as [type])) {
+    $pinvokes = @(
+        @{ Dll = 'kernel32.dll'; Name = 'SetThreadExecutionState'; Return = [uint32]; Params = @([uint32]) }
+        @{ Dll = 'user32.dll';   Name = 'DestroyIcon';             Return = [bool];   Params = @([IntPtr]) }
+    )
+    $asmName = New-Object System.Reflection.AssemblyName 'WorkAwakePower'
+    $access  = [System.Reflection.Emit.AssemblyBuilderAccess]::Run
+    $abType  = [System.Reflection.Emit.AssemblyBuilder]
+    if ($abType.GetMethod('DefineDynamicAssembly', [Type[]]@([System.Reflection.AssemblyName], $access.GetType()))) {
+        $asm = $abType::DefineDynamicAssembly($asmName, $access)
+    } else {
+        $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, $access)
+    }
+    $mod = $asm.DefineDynamicModule('WorkAwakePower')
+    $tb  = $mod.DefineType('WorkAwakePower', [System.Reflection.TypeAttributes]'Public, Abstract, Sealed, BeforeFieldInit')
+    foreach ($p in $pinvokes) {
+        $m = $tb.DefinePInvokeMethod($p.Name, $p.Dll,
+            [System.Reflection.MethodAttributes]'Public, Static, PinvokeImpl, HideBySig',
+            [System.Reflection.CallingConventions]::Standard, $p.Return, [Type[]]$p.Params,
+            [System.Runtime.InteropServices.CallingConvention]::Winapi,
+            [System.Runtime.InteropServices.CharSet]::Auto)
+        $m.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+    }
+    [void]$tb.CreateType()
 }
-"@
 
 $ES_CONTINUOUS       = [uint32]2147483648   # 0x80000000
 $ES_SYSTEM_REQUIRED  = [uint32]1
